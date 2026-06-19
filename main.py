@@ -200,6 +200,8 @@ def train_model(df: pd.DataFrame):
 
 
 def predict_risk(clf, feat: pd.DataFrame) -> list:
+    MIN_SESSIONS = 3  # below this, a risk score is statistically meaningless
+
     FEATURES = ["absence_rate","late_rate","absence_trend","day_encoded","course_encoded","year"]
     X = feat[FEATURES].fillna(0)
 
@@ -207,6 +209,26 @@ def predict_risk(clf, feat: pd.DataFrame) -> list:
     results = []
 
     for i, (_, row) in enumerate(feat.iterrows()):
+        total_sessions = int(row["total"])
+
+        # Not enough data to make a reliable prediction
+        if total_sessions < MIN_SESSIONS:
+            results.append({
+                "student_id":      row["student_id"],
+                "student_name":    row["student_name"],
+                "massar_code":     row["massar_code"],
+                "group_name":      row["group_name"],
+                "absence_rate":    round(float(row["absence_rate"]), 1),
+                "late_rate":       round(float(row["late_rate"]), 1),
+                "attendance_rate": round(float(row["attendance_rate"]), 1),
+                "risk_score":      0.0,
+                "risk_level":      "insufficient_data",
+                "reasons":         [f"Données insuffisantes ({total_sessions} séance(s) seulement — minimum {MIN_SESSIONS} requis)"],
+                "absences":        int(row["absents"]),
+                "total_sessions":  total_sessions,
+            })
+            continue
+
         score = float(proba[i])
         level = "high" if score >= 0.7 else "medium" if score >= 0.4 else "low"
 
@@ -232,10 +254,14 @@ def predict_risk(clf, feat: pd.DataFrame) -> list:
             "risk_level":      level,
             "reasons":         reasons,
             "absences":        int(row["absents"]),
-            "total_sessions":  int(row["total"]),
+            "total_sessions":  total_sessions,
         })
 
-    return sorted(results, key=lambda x: x["risk_score"], reverse=True)
+    # Sort: real risk levels first (by score), insufficient_data students last
+    return sorted(results, key=lambda x: (
+        x["risk_level"] == "insufficient_data",
+        -x["risk_score"]
+    ))
 
 
 # ── Endpoints ─────────────────────────────────────────────────────
@@ -245,7 +271,11 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy", "model_loaded": model is not None}
+    return {
+        "status": "healthy",
+        "model_loaded": model is not None,
+        "note": "model auto-trains on first /predict call if not loaded"
+    }
 
 class TrainRequest(BaseModel):
     school_id: str
@@ -278,15 +308,31 @@ def predict(req: PredictRequest):
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise HTTPException(500, "Supabase env vars missing")
 
-    if model is None:
-        if os.path.exists(MODEL_PATH):
-            model = joblib.load(MODEL_PATH)
-        else:
-            raise HTTPException(400, "Model not trained yet. Call /train first.")
-
     df = fetch_attendance_data(req.school_id)
     if df.empty:
         raise HTTPException(400, "No attendance data found")
+
+    # Auto-train if no model is available — handles Render free tier
+    # restarts that wipe both memory and disk storage.
+    model_status = "cached"
+    if model is None:
+        if os.path.exists(MODEL_PATH):
+            try:
+                model = joblib.load(MODEL_PATH)
+                model_status = "loaded_from_disk"
+            except Exception:
+                model = None
+
+        if model is None:
+            trained_model, _ = train_model(df)
+            if trained_model is None:
+                raise HTTPException(400, "Not enough data to train the model")
+            model = trained_model
+            model_status = "auto_trained"
+            try:
+                joblib.dump(model, MODEL_PATH)
+            except Exception:
+                pass  # disk may not persist on free tier — ok, model stays in memory
 
     feat    = build_features(df)
     results = predict_risk(model, feat)
@@ -296,5 +342,7 @@ def predict(req: PredictRequest):
         "total":          len(results),
         "at_risk_high":   len([r for r in results if r["risk_level"] == "high"]),
         "at_risk_medium": len([r for r in results if r["risk_level"] == "medium"]),
+        "insufficient_data": len([r for r in results if r["risk_level"] == "insufficient_data"]),
         "students":       results[:50],
+        "model_status":   model_status,
     }
